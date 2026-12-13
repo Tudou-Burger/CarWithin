@@ -1,0 +1,67 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: what this build contains
+        required: false
+        default: build
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          xcodebuild -version
+          python3 --version
+
+      - name: Stage MFi identity from official IPA
+        run: |
+          set -euo pipefail
+          mkdir -p App/BundledIdentity
+          curl -sSL --retry 3 -o "$RUNNER_TEMP/official.ipa" \
+            https://github.com/xmz28/CarWithin/releases/download/v1.1.2/CarWithin-1.1.2-unsigned.ipa
+          unzip -o -j "$RUNNER_TEMP/official.ipa" \
+            'Payload/TDSCarKit.app/certificate.p7b' \
+            'Payload/TDSCarKit.app/leaf.cer' \
+            'Payload/TDSCarKit.app/private.x963' -d App/BundledIdentity
+          ls -l App/BundledIdentity
+
+      - name: Generate project
+        env:
+          TDS_BUNDLE_IDENTIFIER: com.hanlinzhou.SameDeviceCarPlayPoC
+        run: python3 Tools/generate_project.py
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Release -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build/source build 2>&1 | tail -n 60
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP=build/source/Build/Products/Release-iphoneos/TDSCarKit.app
+          test -d "$APP" || { echo "app bundle missing"; ls -R build/source/Build/Products || true; exit 1; }
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry CarWithin-unsigned.ipa Payload
+          ls -lh CarWithin-unsigned.ipa
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/TDSCarKit.app/Info.plist || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Payload/TDSCarKit.app/Info.plist || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carwithin-unsigned-ipa
+          path: CarWithin-unsigned.ipa
+          if-no-files-found: error
