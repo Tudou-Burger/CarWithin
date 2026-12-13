@@ -5,6 +5,7 @@ enum MotorcycleProfile: String, CaseIterable {
     case cfmoto700MT, cfmoto800MT, cfmoto800MTX, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550
     case kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, koveInstrument, ns150la, sundiroNS125LA, ns150gx25, wuyangNWG150, nwt150Pro2025
     case zongshenRT150E, kove450RRManIsland2, shouqu5, shouqu62, shouqu5JPEG, ufr150vvl
+    case niuNx
 
     case kove650, qjSaisai600RS, cfmoto500SR, vogeSR150C, kove800XEasyConn, kove800XTravel24, kove450R, kove450RR, kove450RRHighPerf
 
@@ -13,10 +14,11 @@ enum MotorcycleProfile: String, CaseIterable {
     case zontes150D
     case cfmoto450MT, cfmoto450NK, cfmoto675NK, cfmoto800NKAdvanced
 
-    enum Transport { case easyConn, yunmo, thinkerRide, shouqu, erya, kove24, kove450RRH264, kove800XEY }
+    enum Transport { case easyConn, yunmo, thinkerRide, shouqu, erya, kove24, kove450RRH264, kove800XEY, niu }
     var transport: Transport {
         switch self {
         case .koveInstrument, .kove650, .kove450RR: return .erya
+        case .niuNx: return .niu
         case .kove800XHard: return .kove800XEY
         case .kove800XTravel24: return .kove24
         case .kove450RRManIsland2: return .kove450RRH264
@@ -41,6 +43,7 @@ enum MotorcycleProfile: String, CaseIterable {
             .wuyangNWG150: "五羊本田 NWG150",
             .nwt150Pro2025: "五羊本田 NWT150 Pro（2025 款）",
             .zongshenRT150E: "赛科龙 RT150E 5 寸",
+            .niuNx: "小牛 NX 马拉松",
             .kove650: "凯越 650", .qjSaisai600RS: "钱江 26 款赛 600RS 竞技版",
             .cfmoto450MT: "春风 450MT", .cfmoto450NK: "春风 450NK",
             .cfmoto675NK: "春风 675NK", .cfmoto800NKAdvanced: "春风 800NK Advanced",
@@ -105,6 +108,7 @@ enum MotorcycleProfile: String, CaseIterable {
         if self == .cfmoto800MTX { return 672 }
         if self == .wuyangNWG150 || self == .nwt150Pro2025 { return 1024 }
         if self == .ufr150vvl { return 800 }
+        if self == .niuNx { return 800 }
         if self == .kove800XHard { return 592 }
         if self == .shouqu5JPEG { return 800 }
         if let shouquVideoSize { return shouquVideoSize.width }
@@ -119,6 +123,7 @@ enum MotorcycleProfile: String, CaseIterable {
         if self == .wuyangNWG150 { return 600 }
         if self == .nwt150Pro2025 { return 608 }
         if self == .ufr150vvl { return 384 }
+        if self == .niuNx { return 480 }
         if self == .kove800XHard { return 800 }
         if self == .shouqu5JPEG { return 480 }
         if let shouquVideoSize { return shouquVideoSize.height }
@@ -133,6 +138,7 @@ enum MotorcycleProfile: String, CaseIterable {
         }
     }
     var fps: Int {
+        if self == .niuNx { return 13 }
         if transport == .shouqu { return shouquVideoSize == nil ? 5 : 20 }
         return transport == .yunmo || transport == .erya ? 10 : 30
     }
@@ -151,6 +157,7 @@ enum MotorcycleProfile: String, CaseIterable {
         if shouquVideoSize != nil { return CWL("H.264 · 跟随仪表尺寸") }
         if self == .kove650 { return "ITY · H.264 · 1280×640 · 25 FPS" }
         switch transport {
+        case .niu: return "800×480 · H.264 · 13 FPS · TCP 11119"
         case .kove800XEY: return "592×800 · H.264 · 30 FPS"
         case .kove450RRH264: return CWL("640×352 · H.264 · 目标 30 FPS · 原厂仪表")
         case .erya: return CWL("Erya · JPEG · 目标 10 FPS · 尺寸由仪表协商")
@@ -162,6 +169,9 @@ enum MotorcycleProfile: String, CaseIterable {
         }
     }
     var instructions: String {
+        if self == .niuNx {
+            return CWL("小牛 NX 系列 5 寸 TFT：先让 iPhone 加入仪表提供的 Wi-Fi，并彻底退出小牛官方 App（它会占着 11119 端口）。仪表停在投屏／手机互联页面，再在这里启动 CarPlay。仪表 IP 留空时按本机网段的网关地址连接，网关不是仪表时请手填实际 IP。声音走 iPhone 或头盔蓝牙，操作在手机端完成。此档移植自社区 PR，尚未实车验证出画。")
+        }
         if motoplayInitialCanvas != nil {
             return CWL("停车后打开仪表的 MotoPlay 手机互联页面，让 iPhone 加入仪表提供的 Wi-Fi，结束官方 App 的投屏，再启动 CarPlay。使用 iPhone 操作，声音走 iPhone 或蓝牙。仅测试仪表热点版本，仪表触控和车把键仍待验证。")
         }

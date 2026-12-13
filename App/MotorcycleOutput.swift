@@ -58,6 +58,7 @@ final class MotorcycleOutput {
         private var encodeWidth: Int
         private var encodeHeight: Int
         private let erya: EryaConnection?
+        private let niu: NiuConnection?
         private let kove450RR: Kove450RRRecovery?
         // Captured at admission. A queued picture from an earlier instrument pair cannot cross the handshake.
         private var instrumentEpoch: UInt64 = 0
@@ -78,6 +79,8 @@ final class MotorcycleOutput {
         private var latest: CVPixelBuffer?
         private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
         private var lastKeyframe = -Double.infinity
+        private var lastNiuFingerprint: Int?
+        private var lastNiuSentAt = -Double.infinity
         private var lastCodecFailure = -Double.infinity
         private var status = ""
         // Protected by lock; only the KOVE path attaches this revision to encoded frames.
@@ -101,6 +104,7 @@ final class MotorcycleOutput {
             self.yunmo = profile.transport == .yunmo ? YunmoConnection(kove625X: profile == .kove625X, log: onLog) : nil
             self.thinker = profile.transport == .thinkerRide ? ThinkerRideConnection(profile: profile, log: onLog) : nil
             self.shouqu = profile.transport == .shouqu ? ShouquConnection(local: localAddress, target: targetAddress, videoSize: profile.shouquVideoSize, jpeg5: profile == .shouqu5JPEG, pushVideo: profile == .shouqu62, log: onLog) : nil
+            self.niu = profile.transport == .niu ? NiuConnection(local: localAddress, target: targetAddress, log: onLog) : nil
             self.onState = onState
             self.onLog = onLog
             self.requestKeyframe = requestKeyframe
@@ -114,6 +118,7 @@ final class MotorcycleOutput {
                     if let erya { size = try erya.start(local: localAddress, target: targetAddress, videoPort: eryaVideoPort, controlPort: eryaControlPort) }
                     else if let kove450RR { size = try kove450RR.start() }
                     else if let shouqu { size = try shouqu.start() }
+                    else if let niu { size = try niu.start(width: profile.width, height: profile.height) }
                     else if let yunmo { size = try yunmo.start(local: localAddress, target: targetAddress) }
                     else if let thinker, let device { size = try thinker.start(local: localAddress, target: targetAddress, device: device) }
                     else { throw ConfigurationError(CWL("请先扫描并选择仪表蓝牙。")) }
@@ -125,7 +130,7 @@ final class MotorcycleOutput {
                     var first = true
                     var nextFrame = ProcessInfo.processInfo.systemUptime
                     while active {
-                        try erya?.checkHealth(); try yunmo?.checkHealth(); try thinker?.checkHealth(); try shouqu?.checkHealth()
+                        try erya?.checkHealth(); try yunmo?.checkHealth(); try thinker?.checkHealth(); try shouqu?.checkHealth(); try niu?.checkHealth()
                         try kove450RR?.checkHealth(suspendInput: { setKoveInputPaused(true) },
                             resumeInput: { setKoveInputPaused(false) }, requestKeyframe: requestKeyframe,
                             state: { report($0) })
@@ -158,13 +163,26 @@ final class MotorcycleOutput {
                         }
                         if profile == .shouqu5 { try shouqu?.waitForVideoSlot() }
                         var revision: UInt64?
+                        var staticPicture = false
                         let result = queue.sync { () -> H264EncodedFrame? in
                             guard active, let image = latest else { return nil }
                             if kove450RR != nil { revision = lock.withLock { pictureRevision } }
+                            if niu != nil {
+                                // 仪表带宽很窄：画面没变就不重发，最多 1 秒补发一次。
+                                let now = ProcessInfo.processInfo.systemUptime
+                                let fingerprint = Self.fingerprint(image)
+                                if fingerprint == lastNiuFingerprint, now - lastNiuSentAt < 1 {
+                                    staticPicture = true
+                                    return nil
+                                }
+                                lastNiuFingerprint = fingerprint
+                                lastNiuSentAt = now
+                            }
                             return autoreleasepool {
                                 encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first || kove450RR?.needsOpeningPicture == true)
                             }
                         }
+                        if staticPicture { continue }
                         guard let result else {
                             if let kove450RR {
                                 if kove450RR.waitingForRecoveryPicture { continue }
@@ -199,6 +217,7 @@ final class MotorcycleOutput {
                         if let erya { try erya.sendH264(result.data) }
                         else { try thinker?.send(result.data) }
                         try shouqu?.sendVideo(result.data)
+                        if let niu { try niu.send(result.data, isKeyframe: result.isKeyframe) }
                         first = false
                         report("正在投屏 · \(encodeWidth)×\(encodeHeight) · H.264", revision: revision)
                     }
@@ -216,7 +235,7 @@ final class MotorcycleOutput {
 
         private var active: Bool { lock.withLock { !cancelled } }
 
-        func cancel(koveReason: String) { lock.withLock { cancelled = true }; erya?.close(); kove450RR?.close(reason: koveReason); yunmo?.close(); thinker?.close(); shouqu?.close() }
+        func cancel(koveReason: String) { lock.withLock { cancelled = true }; erya?.close(); kove450RR?.close(reason: koveReason); yunmo?.close(); thinker?.close(); shouqu?.close(); niu?.close() }
 
         private func setKoveInputPaused(_ paused: Bool) {
             queue.sync {
@@ -420,7 +439,8 @@ final class MotorcycleOutput {
                     encoder = try H264Encoder(width: encodeWidth, height: encodeHeight,
                                               fps: profile == .kove650 ? 25 : profile.fps,
                                               bitrate: shouquSQBitrate ?? (kove450RR != nil ? Kove450RRProtocol.encoderBitrate : profile.width * profile.height * 3),
-                                              profileLevel: kove450RR != nil ? kVTProfileLevel_H264_Main_3_0 : kVTProfileLevel_H264_Baseline_AutoLevel) { [weak self] result in
+                                              profileLevel: kove450RR != nil ? kVTProfileLevel_H264_Main_3_0 : (niu != nil ? kVTProfileLevel_H264_Baseline_3_0 : kVTProfileLevel_H264_Baseline_AutoLevel),
+                                              keyframeInterval: niu != nil ? 3 : 1) { [weak self] result in
                         guard let self else { return }
                         self.lock.withLock { self.encoded = result }
                     }
@@ -430,7 +450,7 @@ final class MotorcycleOutput {
                 let stamp = CMTime(seconds: now, preferredTimescale: 1_000_000)
                 lock.withLock { encoded = nil }
                 try encoder.encode(try fittedImage(image), presentationTime: stamp,
-                                   forceKeyframe: forceKeyframe || now - lastKeyframe >= 1)
+                                   forceKeyframe: forceKeyframe || now - lastKeyframe >= (niu != nil ? 3 : 1))
                 encoder.complete()
                 let result = lock.withLock {
                     defer { encoded = nil }
@@ -449,6 +469,34 @@ final class MotorcycleOutput {
                 logCodecFailure("编码", error)
                 return nil
             }
+        }
+
+        /// 稀疏采样整帧像素，用来判断画面是否真的变了（小牛档据此跳过重复帧）。
+        private static func fingerprint(_ image: CVPixelBuffer) -> Int {
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(image) else { return 0 }
+            let width = CVPixelBufferGetWidth(image)
+            let height = CVPixelBufferGetHeight(image)
+            guard width > 0, height > 0 else { return 0 }
+            let rowBytes = CVPixelBufferGetBytesPerRow(image)
+            let stepX = max(1, width / 40)
+            let stepY = max(1, height / 30)
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            var hash = 0
+            var y = 0
+            while y < height {
+                let row = bytes + y * rowBytes
+                var x = 0
+                while x < width {
+                    let pixel = x * 4
+                    let value = (Int(row[pixel]) << 16) | (Int(row[pixel + 1]) << 8) | Int(row[pixel + 2])
+                    hash = hash &* 31 &+ (value ^ (x << 16) ^ y)
+                    x += stepX
+                }
+                y += stepY
+            }
+            return hash
         }
 
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
@@ -497,7 +545,7 @@ final class MotorcycleOutput {
 
         func close() {
             lock.withLock { acceptingFrames = false }
-            erya?.close(); kove450RR?.close(); yunmo?.close(); thinker?.close(); shouqu?.close()
+            erya?.close(); kove450RR?.close(); yunmo?.close(); thinker?.close(); shouqu?.close(); niu?.close()
             decoder?.invalidate()
             decoder = nil
             encoder?.invalidate()
